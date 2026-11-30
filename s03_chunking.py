@@ -1,6 +1,5 @@
 # 03_chunking.py
 import re
-import importlib
 import spacy
 
 # Lazy load spaCy English language model only if NER is enabled
@@ -19,27 +18,39 @@ def get_spacy_model():
 
 from s02_preprocessing import preprocess_documents
 
+
 # -------------------------------------------------------------------
-# NER Extraction Function (Optional)
+# NER Extraction Function (Optional - All Entity Types)
 # -------------------------------------------------------------------
-def extract_people_entities(text):
-    """
-    Runs spaCy NER on a text chunk and returns a sorted, deduplicated 
-    list of detected PERSON entities (character names).
-    """
+NOISY_LABELS = {"CARDINAL", "ORDINAL", "QUANTITY", "PERCENT", "MONEY"}
+
+def extract_entities(text):
     model = get_spacy_model()
     doc = model(text)
-    people = set()
+    entities = set()
     for ent in doc.ents:
-        if ent.label_ == "PERSON":
-            name = ent.text.strip().rstrip("'s")
-            if len(name) > 2:  # Filter out single-letter noise
-                people.add(name)
-    return sorted(list(people))
+        if ent.label_ in NOISY_LABELS:
+            continue
+        cleaned = re.sub(r"\s+", " ", ent.text).strip()
+        cleaned = re.sub(r"(?i)'s$", "", cleaned).strip()
+        if len(cleaned) > 1:
+            entities.add(cleaned)
+    return sorted(entities)
 
 
 # -------------------------------------------------------------------
-# Strategy 1: Word-Based Fixed Size Chunker 
+# Helper: Split Text into Sentences with Normal Regex (Keeps \n\n)
+# -------------------------------------------------------------------
+def split_sentences_regex(text):
+    """
+    Splits text into sentences using standard regex without collapsing
+    paragraph breaks (\n\n) into single spaces.
+    """
+    return [s.strip() for s in re.split(r'(?<=[.!?])\s+', text.strip()) if s.strip()]
+
+
+# -------------------------------------------------------------------
+# Strategy 1: Word-Based Fixed Size Chunker
 # -------------------------------------------------------------------
 def chunk_fixed(text, chunk_size=50, overlap=10):
     """
@@ -67,76 +78,128 @@ def chunk_fixed(text, chunk_size=50, overlap=10):
 
 
 # -------------------------------------------------------------------
-# Strategy 2: Hybrid Sentence Chunker with Word Caps & Sentence Overlap (Fixed)
+# Strategy 2: Parent-Child Sliding Sentence Chunker (Across Paragraphs)
 # -------------------------------------------------------------------
-def chunk_sentences_with_overlap(text, max_words=300, overlap_sentences=1):
+def chunk_parent_child_sentences(
+    doc_text,
+    doc_id,
+    chapter,
+    doc_type,
+    max_words=300,
+    overlap_sentences=1,
+    parent_start_index=1,
+    extract_ner=False,
+):
     """
-    Splits text into sentence groups up to a max word limit, 
-    maintaining a sentence-level overlap buffer across chunks.
+    Treats each paragraph (\n\n) in a document as a parent chunk, and builds
+    sentence-level sliding-window child chunks that can span across paragraphs.
+    Each child chunk's `parent_id` is set to the parent of its FIRST sentence,
+    and child chunks inherit entities extracted from their parent paragraph.
     """
-    # Clean up internal newlines so sentences split reliably
-    cleaned_text = re.sub(r'\s+', ' ', text).strip()
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned_text) if s.strip()]
-    
-    if not sentences:
-        return [text] if text.strip() else []
-        
-    chunks = []
+    paragraphs = [p.strip() for p in doc_text.split("\n\n") if p.strip()]
+    if not paragraphs:
+        return [], {}
+
+    parents_lookup = {}
+    tagged_sentences = []  # List of tuples: (sentence_text, parent_id)
+
+    for offset, para in enumerate(paragraphs):
+        parent_id = f"parent_{parent_start_index + offset}"
+        parent_record = {
+            "parent_id": parent_id,
+            "original_doc_id": doc_id,
+            "chapter": chapter,
+            "type": doc_type,
+            "text": para,
+        }
+        if extract_ner:
+            parent_record["entities"] = extract_entities(para)
+
+        parents_lookup[parent_id] = parent_record
+
+        sentences = split_sentences_regex(para)
+        if not sentences:
+            sentences = [para]
+
+        for sent in sentences:
+            tagged_sentences.append((sent, parent_id))
+
+    if not tagged_sentences:
+        return [], parents_lookup
+
+    child_windows = []  # List of tuples: (child_text, primary_parent_id)
     i = 0
-    
-    while i < len(sentences):
-        current = []
+
+    while i < len(tagged_sentences):
+        current_sents = []
         words_count = 0
         j = i
-        
-        # Keep adding sentences until we hit max_words or run out of sentences
-        while j < len(sentences):
-            sentence_words = len(sentences[j].split())
-            
-            # If even the very first sentence exceeds max_words, take it to prevent infinite loop
-            if not current and sentence_words > max_words:
-                current.append(sentences[j])
+
+        while j < len(tagged_sentences):
+            sent_text, _ = tagged_sentences[j]
+            sentence_words = len(sent_text.split())
+
+            # If even the very first sentence in the window exceeds max_words, take it
+            if not current_sents and sentence_words > max_words:
+                current_sents.append(tagged_sentences[j])
                 j += 1
                 break
-                
-            # If adding this sentence exceeds the word cap, stop expanding this chunk
-            if current and (words_count + sentence_words > max_words):
+
+            # Stop before exceeding the word cap
+            if current_sents and (words_count + sentence_words > max_words):
                 break
-                
-            current.append(sentences[j])
+
+            current_sents.append(tagged_sentences[j])
             words_count += sentence_words
             j += 1
-            
-        chunks.append(" ".join(current))
-        
-        # If we reached the end of the sentences, we are done
-        if j >= len(sentences):
+
+        child_text = " ".join(s for s, _ in current_sents)
+        # Standard parent assignment: parent of the FIRST sentence in the chunk
+        primary_parent_id = current_sents[0][1]
+        child_windows.append((child_text, primary_parent_id))
+
+        if j >= len(tagged_sentences):
             break
-            
-        # Calculate next start index using overlap, ensuring we always move forward at least 1 step
-        advance = max(1, len(current) - overlap_sentences)
-        i += min(advance, len(current)) # Prevent getting stuck
-    
-    return chunks
+
+        advance = max(1, len(current_sents) - overlap_sentences)
+        i += min(advance, len(current_sents))
+
+    return child_windows, parents_lookup
 
 
 # -------------------------------------------------------------------
 # Main Pipeline Function with Optional NER
 # -------------------------------------------------------------------
-#chunking: in og data, each summary/analysis is doc, each paragraph is parent to sentence overlapped chunks
-def create_chunks(strategy="sentence", chunk_size=50, overlap=10, max_words=50, overlap_sentences=1, extract_ner=False):
+def create_chunks(
+    strategy="sentence",
+    chunk_size=50,
+    overlap=10,
+    max_words=50,
+    overlap_sentences=1,
+    parent_start_index=1,
+    extract_ner=False,
+    return_parents=False,
+):
     """
-    Loads preprocessed documents, splits them into chunks, and optionally 
-    extracts PERSON entities via spaCy NER.
-    
+    Loads preprocessed documents, splits them into chunks, and optionally
+    extracts entities via spaCy NER on parent paragraphs (inherited by children).
+
     Parameters:
-      - strategy: 'fixed' or 'sentence'
-      - extract_ner: Boolean (True/False) to toggle character name extraction
+    - strategy: 'fixed' or 'sentence' (parent-child sentence chunking across paragraphs)
+    - chunk_size: Fixed chunk word count (when strategy='fixed')
+    - overlap: Fixed chunk word overlap (when strategy='fixed')
+    - max_words: Max words per sentence-window child chunk (when strategy='sentence')
+    - overlap_sentences: Number of overlapping sentences between child windows
+    - parent_start_index: Starting index for global parent IDs
+    - extract_ner: Boolean (True/False) to toggle parent-level entity extraction
+    - return_parents: If True, returns (all_chunks, parents_by_id)
     """
     preprocessed_docs = preprocess_documents()
     all_chunks = []
+    all_parents = {}
     chunk_counter = 1
-    
+    parent_counter = parent_start_index
+
     for doc in preprocessed_docs:
         text = doc.get("text", "")
         if not text:
@@ -145,51 +208,84 @@ def create_chunks(strategy="sentence", chunk_size=50, overlap=10, max_words=50, 
         doc_id = doc.get("id", f"doc_{chunk_counter}")
         chapter = doc.get("chapter", "Unknown Chapter")
         doc_type = doc.get("type", "unknown")
-        
-        # Select requested chunking strategy
+
         if strategy == "sentence":
-            text_chunks = chunk_sentences_with_overlap(
-                text, 
-                max_words=max_words, 
-                overlap_sentences=overlap_sentences
+            child_items, doc_parents = chunk_parent_child_sentences(
+                doc_text=text,
+                doc_id=doc_id,
+                chapter=chapter,
+                doc_type=doc_type,
+                max_words=max_words,
+                overlap_sentences=overlap_sentences,
+                parent_start_index=parent_counter,
+                extract_ner=extract_ner,
             )
+            all_parents.update(doc_parents)
+            parent_counter += len(doc_parents)
+
+            for chunk_text, parent_id in child_items:
+                chunk_data = {
+                    "chunk_id": f"chunk_{chunk_counter}",
+                    "parent_id": parent_id,
+                    "original_doc_id": doc_id,
+                    "chapter": chapter,
+                    "type": doc_type,
+                    "text": chunk_text,
+                }
+                if extract_ner:
+                    parent_ents = all_parents.get(parent_id, {}).get("entities", [])
+                    chunk_data["entities"] = list(parent_ents)
+
+                all_chunks.append(chunk_data)
+                chunk_counter += 1
         else:
             text_chunks = chunk_fixed(
-                text, 
-                chunk_size=chunk_size, 
-                overlap=overlap
+                text,
+                chunk_size=chunk_size,
+                overlap=overlap,
             )
-            
-        # Wrap each chunk into a dictionary preserving metadata
-        for chunk_text in text_chunks:
-            chunk_data = {
-                "chunk_id": f"chunk_{chunk_counter}",
-                "original_doc_id": doc_id,
-                "chapter": chapter,
-                "type": doc_type,
-                "text": chunk_text
-            }
-            
-            # Conditionally extract and add NER entities
-            if extract_ner:
-                chunk_data["entities"] = extract_people_entities(chunk_text)
-                
-            all_chunks.append(chunk_data)
-            chunk_counter += 1
-            
+            for chunk_text in text_chunks:
+                chunk_data = {
+                    "chunk_id": f"chunk_{chunk_counter}",
+                    "original_doc_id": doc_id,
+                    "chapter": chapter,
+                    "type": doc_type,
+                    "text": chunk_text,
+                }
+                if extract_ner:
+                    chunk_data["entities"] = extract_entities(chunk_text)
+
+                all_chunks.append(chunk_data)
+                chunk_counter += 1
+
+    if return_parents:
+        return all_chunks, all_parents
     return all_chunks
 
 
 if __name__ == "__main__":
-    # Test chunks generation with NER enabled
-    chunks = create_chunks(strategy="sentence", chunk_size=50, overlap=10, max_words=50, overlap_sentences=1, extract_ner=True)
-    
-    print(f"--- Chunks with Optional NER Metadata ---")
-    print(f"Total Chunks Created: {len(chunks)}")
+    #docs = preprocess_documents()
+    #print(repr(docs[2]["text"]))  #
+    chunks, parents = create_chunks(
+        strategy="sentence",
+        chunk_size=50,
+        overlap=10,
+        max_words=50,
+        overlap_sentences=1,
+        parent_start_index=1,
+        extract_ner=True,
+        return_parents=True,
+    )
+
+    print(f"--- Parent-Child Chunks with Inherited Parent NER Metadata ---")
+    print(f"Total Parents Created: {len(parents)}")
+    print(f"Total Child Chunks Created: {len(chunks)}")
     if chunks:
-        sample_index = 30
-        sample = chunks[sample_index] if sample_index < len(chunks) else chunks[-1]
-        print(f"Sample [{sample['chunk_id']} | {sample['chapter']} ({sample['type'].upper()})]:")
+        sample_index = min(30, len(chunks) - 1)
+        sample = chunks[sample_index]
+        parent_doc = parents.get(sample["parent_id"], {})
+        print(f"Sample [{sample['chunk_id']} -> {sample['parent_id']} | {sample['chapter']} ({sample['type'].upper()})]:")
         if 'entities' in sample:
-            print(f"Detected Entities: {sample['entities']}")
-        print(f"Text: '{sample['text']}'")
+            print(f"Inherited Entities: {sample['entities']}")
+        print(f"Child Text: '{sample['text']}'")
+        print(f"Parent Text: '{parent_doc.get('text', '')}'")

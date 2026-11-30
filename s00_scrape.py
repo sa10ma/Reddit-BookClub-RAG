@@ -28,43 +28,75 @@ def scrape_sparknotes():
             print(f"Could not find main content container for Section {i}")
             continue
             
+
+        # need new logic to add each full segment as a separate doc 
+        # while summary/ analysis, we append to same string and push as one doc.
+        # need to keep indication of new paragraph to later split into parent/child chunks
+        
+        buffered_paras = []
         current_type = "summary" # Default fallback type
-        
-        # Find headers and paragraphs in chronological order inside the container
         elements = container.find_all(['h2', 'h3', 'p'])
-        
+
         for el in elements:
             tag_name = el.name
-            text = el.get_text().strip()
-            
-            # Check if the element is a section header to switch between summary/analysis
+            text = el.get_text(" ", strip=True)
+            if not text:
+                continue
+
             if tag_name in ['h2', 'h3']:
-                header_text = text.lower()
-                if 'summary' in header_text:
+                # 1. If we were collecting a summary or analysis, save it now before moving on
+                if buffered_paras and current_type in ('summary', 'analysis'):
+                    documents.append({
+                        "id": f"doc_{doc_counter}",
+                        "chapter": f"Chapter {i-1}" if i > 1 else "Prologue",
+                        "type": current_type,
+                        "text": "\n\n".join(buffered_paras),
+                    })
+                    #print(documents[-1])  # Debug: print the last added document
+                    doc_counter += 1
+                    buffered_paras = []
+
+                # 2. Update mode based on the new heading
+                header_lower = text.lower()
+                if 'summary' in header_lower:
                     current_type = 'summary'
-                elif 'analysis' in header_text:
+                elif 'analysis' in header_lower:
                     current_type = 'analysis'
-                    
-            # If it's a paragraph, tag it with the current chapter and type
-            elif tag_name == 'p':
-                if i == 1:
-                    if len(text) > 60: # Filter out short boilerplate sentences
-                        documents.append({
-                            "id": f"doc_{doc_counter}",
-                            "chapter": "Prologue",
-                            "type": current_type, # 'summary' or 'analysis'
-                            "text": text
-                        })
                 else:
-                    if len(text) > 60: # Filter out short boilerplate sentences
-                        documents.append({
-                            "id": f"doc_{doc_counter}",
-                            "chapter": f"Chapter {i-1}",
-                            "type": current_type, # 'summary' or 'analysis'
-                            "text": text
-                        })      
-                
-                doc_counter += 1
+                    current_type = 'other'
+                    # Non-summary/analysis headings are added as their own separate doc
+                    documents.append({
+                        "id": f"doc_{doc_counter}",
+                        "chapter": f"Chapter {i-1}" if i > 1 else "Prologue",
+                        "type": "other",
+                        "text": text,
+                    })
+                    doc_counter += 1
+
+            elif tag_name == 'p':
+                if len(text) <= 60:
+                    continue
+
+                if current_type in ('summary', 'analysis'):
+                    buffered_paras.append(text)
+                else:
+                    documents.append({
+                        "id": f"doc_{doc_counter}",
+                        "chapter": f"Chapter {i-1}" if i > 1 else "Prologue",
+                        "type": current_type or "other",
+                        "text": text,
+                    })
+                    doc_counter += 1
+
+        # Don't forget the last summary/analysis at the very end of the page!
+        if buffered_paras and current_type in ('summary', 'analysis'):
+            documents.append({
+                "id": f"doc_{doc_counter}",
+                "chapter": f"Chapter {i-1}" if i > 1 else "Prologue",
+                "type": current_type,
+                "text": "\n\n".join(buffered_paras),
+            })
+            doc_counter += 1
 
     # Ensure the data directory exists
     os.makedirs("data", exist_ok=True)
