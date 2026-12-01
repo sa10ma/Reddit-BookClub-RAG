@@ -1,0 +1,10 @@
+streamlit
+scikit-learn
+numpy
+pandas
+chromadb
+sentence-transformers
+nltk
+rank-bm25
+openai
+python-dotenv
