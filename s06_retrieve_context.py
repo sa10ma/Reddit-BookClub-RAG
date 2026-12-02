@@ -178,8 +178,8 @@ class LiteraturePipelineRetriever:
         max_chunks_per_document=1,
         deduplicate_parents=True,
         word_budget=500,
-        min_score_ratio=0.80,
-        min_absolute_score=0.05,
+        min_score_ratio=0.40,
+        min_absolute_score=0.8,
     ):
         """
         Builds an LLM-ready context string from retrieved chunks.
